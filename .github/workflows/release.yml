@@ -1,0 +1,132 @@
+# Builds whisper.cpp (official source, the tag in pins.json) for Windows x64 with Vulkan, smoke-tests it,
+# and publishes a GitHub Release with the build, the speech model and the VAD model (mirrored, hash-checked),
+# their licenses and SHA256SUMS. Run by hand after changing pins.json.
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      build:
+        description: 'Build number for this whisper.cpp tag (release tag is <whisperCppTag>-<build>)'
+        required: true
+        default: '1'
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read pins
+        id: pins
+        run: |
+          $p = Get-Content pins.json -Raw | ConvertFrom-Json
+          "tag=$($p.whisperCppTag)" >> $env:GITHUB_OUTPUT
+          "commit=$($p.whisperCppCommit)" >> $env:GITHUB_OUTPUT
+          "vulkan=$($p.vulkanSdkVersion)" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ggml-org/whisper.cpp
+          ref: ${{ steps.pins.outputs.commit }}
+          path: src
+
+      - name: Check the source is the pinned tag
+        run: |
+          $tagCommit = (Invoke-RestMethod "https://api.github.com/repos/ggml-org/whisper.cpp/git/ref/tags/${{ steps.pins.outputs.tag }}").object.sha
+          if ($tagCommit -ne '${{ steps.pins.outputs.commit }}') { throw "Tag ${{ steps.pins.outputs.tag }} is $tagCommit, pins.json says ${{ steps.pins.outputs.commit }}" }
+
+      - name: Install the Vulkan SDK (build only)
+        run: |
+          $v = '${{ steps.pins.outputs.vulkan }}'
+          $exe = "$env:RUNNER_TEMP\vulkansdk.exe"
+          Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$v/windows/vulkansdk-windows-X64-$v.exe" -OutFile $exe
+          $root = "C:\VulkanSDK\$v"
+          $p = Start-Process $exe -ArgumentList '--root', $root, '--accept-licenses', '--default-answer', '--confirm-command', 'install' -Wait -PassThru
+          if ($p.ExitCode) { throw "Vulkan SDK installer exited with $($p.ExitCode)" }
+          "VULKAN_SDK=$root" >> $env:GITHUB_ENV
+
+      - name: Build
+        run: ./build.ps1 -Source "$env:GITHUB_WORKSPACE\src" -OutDir "$env:RUNNER_TEMP\out" -BuildDir 'C:\wvb'
+
+      - name: Fetch and check the models
+        run: |
+          $p = Get-Content pins.json -Raw | ConvertFrom-Json
+          foreach ($m in $p.models) {
+            $f = "$env:RUNNER_TEMP\out\$($m.name)"
+            Invoke-WebRequest $m.url -OutFile $f
+            $h = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
+            if ($h -ne $m.sha256) { throw "$($m.name): sha256 $h, expected $($m.sha256)" }
+          }
+          Copy-Item licenses\* "$env:RUNNER_TEMP\out"
+
+      - name: Smoke test (CPU; hosted runners have no GPU)
+        run: |
+          $x = "$env:RUNNER_TEMP\smoke"
+          Expand-Archive "$env:RUNNER_TEMP\out\whisper-win-x64-vulkan-${{ steps.pins.outputs.tag }}.zip" $x
+          $o = & "$x\whisper-cli.exe" -m "$env:RUNNER_TEMP\out\ggml-large-v3-turbo-q5_0.bin" -l auto -t 4 `
+                 --vad -vm "$env:RUNNER_TEMP\out\ggml-silero-v5.1.2.bin" -nt -np -f src\samples\jfk.wav
+          $o
+          if ("$o" -notmatch 'ask not what your country') { throw 'Smoke test transcript is wrong' }
+
+      - name: Checksums
+        run: |
+          Push-Location "$env:RUNNER_TEMP\out"
+          Get-ChildItem -File | Where-Object Name -ne 'SHA256SUMS' | Sort-Object Name | ForEach-Object {
+            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+          } | Set-Content -Encoding ascii SHA256SUMS
+          Get-Content SHA256SUMS
+          Pop-Location
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: ${{ runner.temp }}/out/*
+
+  # The seethebug skill uses the official Linux build on Linux. Check that it transcribes with these
+  # models and the flags the skill passes, so a whisper.cpp update can't break that path unnoticed.
+  linux-official-smoke:
+    needs: windows
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: out
+      - name: Smoke test the official whisper-bin-ubuntu-x64
+        run: |
+          tag=$(jq -r .whisperCppTag pins.json)
+          curl -sSLf -o w.tgz "https://github.com/ggml-org/whisper.cpp/releases/download/$tag/whisper-bin-ubuntu-x64.tar.gz"
+          sha256sum w.tgz
+          tar -xzf w.tgz
+          curl -sSLf -o jfk.wav https://raw.githubusercontent.com/ggml-org/whisper.cpp/$tag/samples/jfk.wav
+          export LD_LIBRARY_PATH="$PWD/whisper-bin-ubuntu-x64"
+          ./whisper-bin-ubuntu-x64/whisper-cli -m out/ggml-large-v3-turbo-q5_0.bin -l auto -t 4 \
+            --vad -vm out/ggml-silero-v5.1.2.bin -ovtt --max-len 60 --split-on-word -nt -np -f jfk.wav | tee t.txt
+          grep -qi 'ask not what your country' t.txt
+
+  publish:
+    needs: [windows, linux-official-smoke]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: out
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(jq -r .whisperCppTag pins.json)
+          rel="$tag-${{ inputs.build }}"
+          gh release create "$rel" out/* --title "whisper.cpp $tag for Windows x64 (Vulkan), build ${{ inputs.build }}" \
+            --notes "Built unmodified from ggml-org/whisper.cpp $tag ($(jq -r .whisperCppCommit pins.json)) by this workflow. Includes mirrored, hash-checked models: Whisper large-v3-turbo q5_0 (MIT, OpenAI) and Silero VAD v5.1.2 (MIT). See SHA256SUMS."
